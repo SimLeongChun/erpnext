@@ -773,15 +773,7 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 	}
 
 	calculate_withholding_amount(frm, cdt, cdn) {
-		// Calculate withholding amount: taxable_amount * tax_rate / 100
-		let row = frappe.get_doc(cdt, cdn);
-		let withholding_amount = flt(
-			(row.taxable_amount * row.tax_rate) / 100,
-			precision("withholding_amount", row)
-		);
-
-		// Set the calculated withholding amount
-		frappe.model.set_value(cdt, cdn, "withholding_amount", withholding_amount);
+		erpnext.utils.set_withholding_amount(cdt, cdn);
 	}
 
 	send_sms() {
@@ -832,6 +824,10 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 			if (!this.validate_company_and_party()) {
 				this.frm.fields_dict["items"].grid.grid_rows[item.idx - 1].remove();
 			} else {
+				if (item.pricing_rules) {
+					item.margin_type = "";
+					item.margin_rate_or_amount = 0;
+				}
 				item.pricing_rules = "";
 				return this.frm.call({
 					method: "erpnext.stock.get_item_details.get_item_details",
@@ -863,6 +859,9 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 							return_against: me.frm.doc.return_against,
 							is_subcontracted: me.frm.doc.is_subcontracted,
 							ignore_pricing_rule: me.frm.doc.ignore_pricing_rule,
+							coupon_code: me.frm.doc.coupon_code,
+							sales_partner: me.frm.doc.sales_partner,
+							campaign: me.frm.doc.utm_campaign,
 							doctype: me.frm.doc.doctype,
 							name: me.frm.doc.name,
 							project: item.project || me.frm.doc.project,
@@ -3537,7 +3536,7 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 				() => (this.frm.doc.ignore_pricing_rule = 1),
 				() => this.frm.trigger("ignore_pricing_rule"),
 				() => (this.frm.doc.ignore_pricing_rule = _ignore_pricing_rule),
-				() => this.frm.trigger("apply_pricing_rule"),
+				() => this.apply_pricing_rule(),
 				() => (this.frm._last_coupon_code = this.frm.doc.coupon_code),
 			]);
 		}

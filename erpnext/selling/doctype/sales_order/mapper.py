@@ -500,10 +500,12 @@ def make_sales_invoice(
 		)
 
 	def postprocess(source, target):
+		from erpnext.accounts.services.advances import set_advances
+
 		set_missing_values(source, target)
 		# Get the advance paid Journal Entries in Sales Invoice Advance
 		if target.get("allocate_advances_automatically"):
-			target.set_advances()
+			set_advances(target)
 
 		make_packing_list(target)
 		set_serial_batch_for_bundle_reservation(
@@ -955,6 +957,8 @@ def make_work_orders(items: str | dict, sales_order: str, company: str, project:
 @frappe.whitelist()
 def make_production_plan(source_name: str, target_doc: str | dict | Document | None = None):
 	sales_order = frappe.get_doc("Sales Order", source_name)
+	sales_order.check_permission("read")
+	frappe.has_permission("Production Plan", "create", throw=True)
 
 	production_plan = frappe.new_doc(
 		"Production Plan",

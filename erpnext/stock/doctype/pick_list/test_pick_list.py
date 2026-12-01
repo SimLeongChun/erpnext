@@ -2170,6 +2170,55 @@ class TestPickList(ERPNextTestSuite):
 		pick_list = create_pick_list(sales_order.name)
 		self.assertEqual(pick_list.locations, [])
 
+	def test_closed_sales_order_releases_the_stock_its_pick_list_holds(self):
+		from erpnext.controllers.item_close import update_closed_status
+		from erpnext.stock.doctype.pick_list.pick_list import get_pick_list_holders
+
+		warehouse = "_Test Warehouse - _TC"
+		item = make_item(properties={"is_stock_item": 1}).name
+		other_item = make_item(properties={"is_stock_item": 1}).name
+		make_stock_entry(item=item, to_warehouse=warehouse, qty=20, basic_rate=100)
+		make_stock_entry(item=other_item, to_warehouse=warehouse, qty=5, basic_rate=100)
+		row_closed = make_sales_order(
+			item_list=[
+				{"item_code": item, "warehouse": warehouse, "qty": 10, "rate": 100},
+				{"item_code": other_item, "warehouse": warehouse, "qty": 5, "rate": 100},
+			]
+		)
+		order_closed = make_sales_order(item_code=item, warehouse=warehouse, qty=10, rate=100)
+		for sales_order in (row_closed, order_closed):
+			create_pick_list(sales_order.name).submit()
+
+		update_closed_status("Sales Order", row_closed.name, [row_closed.items[0].name], 1)
+		self.assertNotEqual(frappe.db.get_value("Sales Order", row_closed.name, "status"), "Closed")
+		self.assertEqual(sum(row.holding_qty for row in get_pick_list_holders([other_item])), 5)
+		order_closed.reload()
+		order_closed.update_status("Closed")
+
+		self.assertEqual(get_pick_list_holders([item]), [])
+		new_order = make_sales_order(item_code=item, warehouse=warehouse, qty=20, rate=100)
+		self.assertEqual([row.qty for row in create_pick_list(new_order.name).locations], [20])
+
+		# reopening holds the stock again
+		update_closed_status("Sales Order", row_closed.name, [row_closed.items[0].name], 0)
+		order_closed.reload()
+		order_closed.update_status("Draft")
+		self.assertEqual(sum(row.holding_qty for row in get_pick_list_holders([item])), 20)
+
+	@ERPNextTestSuite.change_settings("Stock Settings", {"enable_stock_reservation": 1})
+	def test_bundle_row_with_reserved_components_cannot_close(self):
+		from erpnext.controllers.item_close import update_closed_status
+
+		warehouse = "_Test Warehouse - _TC"
+		bundle, _components = create_product_bundle([2], warehouse=warehouse)
+		sales_order = make_sales_order(item_code=bundle, warehouse=warehouse, qty=2)
+		pick_list = create_pick_list(sales_order.name)
+		pick_list.submit()
+		pick_list.create_stock_reservation_entries(notify=False)
+
+		with self.assertRaisesRegex(frappe.ValidationError, "Unreserve it before closing the row"):
+			update_closed_status("Sales Order", sales_order.name, [sales_order.items[0].name], 1)
+
 	def test_delivery_note_leaves_out_unselected_bundles_and_rows_without_order(self):
 		warehouse = "_Test Warehouse - _TC"
 		item = make_item(properties={"is_stock_item": 1}).name
@@ -4775,6 +4824,52 @@ class TestPickList(ERPNextTestSuite):
 		)
 		self.assertIn(pl.name, [row["name"] for row in result])
 
+	def test_pick_list_query_lists_pick_list_without_sales_order_for_its_customer(self):
+		from erpnext.stock.doctype.pick_list.pick_list import get_pick_list_query
+
+		warehouse = "_Test Warehouse - _TC"
+		item = make_item().name
+		make_stock_entry(item=item, to_warehouse=warehouse, qty=10, basic_rate=100)
+
+		def make_pick_list(purpose):
+			return frappe.get_doc(
+				{
+					"doctype": "Pick List",
+					"company": "_Test Company",
+					"purpose": purpose,
+					"customer": "_Test Customer",
+					"locations": [
+						{
+							"item_code": item,
+							"qty": 2,
+							"stock_qty": 2,
+							"conversion_factor": 1,
+							"warehouse": warehouse,
+						}
+					],
+				}
+			).submit()
+
+		def get_listed(customer):
+			filters = {"company": "_Test Company", "customer": customer}
+			return [row["name"] for row in get_pick_list_query("Pick List", "", "name", 0, 20, filters)]
+
+		pick_list = make_pick_list("Delivery")
+		transfer_pick_list = make_pick_list("Material Transfer")
+
+		self.assertIn(pick_list.name, get_listed("_Test Customer"))
+		self.assertNotIn(pick_list.name, get_listed("_Test Customer 1"))
+		self.assertNotIn(transfer_pick_list.name, get_listed("_Test Customer"))
+
+		# Get Items From fills the open form and leaves saving to the user
+		delivery_note = frappe.new_doc("Delivery Note", company="_Test Company", customer="_Test Customer")
+		delivery_note = create_dn_for_pick_lists(
+			pick_list.name, delivery_note.as_dict(), {"customer": "_Test Customer"}
+		)
+
+		self.assertTrue(delivery_note.is_new())
+		self.assertEqual([row.against_pick_list for row in delivery_note.items], [pick_list.name])
+
 	def test_pick_list_query_keeps_company_restricted_user_in_own_company(self):
 		from frappe.core.doctype.user_permission.test_user_permission import create_user
 		from frappe.permissions import add_user_permission
@@ -4805,6 +4900,39 @@ class TestPickList(ERPNextTestSuite):
 		frappe.set_user(users["_Test Company"])
 		result = get_pick_list_query("Pick List", "", "name", 0, 20, filters)
 		self.assertIn(pick_list.name, [row["name"] for row in result])
+
+	def test_pick_list_query_follows_user_permissions(self):
+		from frappe.core.doctype.user_permission.test_user_permission import create_user
+		from frappe.permissions import add_user_permission
+
+		from erpnext.stock.doctype.pick_list.pick_list import get_pick_list_query
+
+		item = make_item().name
+		make_stock_entry(item=item, to_warehouse="_Test Warehouse - _TC", qty=10, basic_rate=100)
+		sales_order = make_sales_order(item_code=item, qty=5, rate=100)
+		pick_list = create_pick_list(sales_order.name)
+		pick_list.submit()
+
+		visible = {
+			("Customer", "_Test Customer 1", None): False,
+			("Customer", "_Test Customer 1", "Sales Order"): False,
+			("Warehouse", "_Test Warehouse 1 - _TC", None): False,
+			("Customer", sales_order.customer, None): True,
+		}
+		filters = {"company": sales_order.company, "customer": sales_order.customer}
+		self.addCleanup(frappe.set_user, "Administrator")
+
+		for (allow, value, applicable_for), expected in visible.items():
+			email = (
+				f"pick-list-query-{frappe.scrub(value)}-{frappe.scrub(applicable_for or 'all')}@example.com"
+			)
+			user = create_user(email, "Stock User").name
+			add_user_permission(allow, value, user, applicable_for=applicable_for)
+
+			frappe.set_user(user)
+			result = get_pick_list_query("Pick List", "", "name", 0, 20, filters)
+			self.assertEqual(pick_list.name in [row["name"] for row in result], expected, (allow, value))
+			frappe.set_user("Administrator")
 
 	def test_pick_list_query_refuses_a_company_that_is_not_text(self):
 		from erpnext.stock.doctype.pick_list.pick_list import get_pending_work_orders, get_pick_list_query
