@@ -1688,7 +1688,8 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 
 	shipping_rule() {
 		var me = this;
-		if (this.frm.doc.shipping_rule) {
+		// with no rule, the server removes the row the previous rule added
+		if (this.frm.doc.shipping_rule || this.frm.doc.taxes?.some((tax) => tax.set_by_shipping_rule)) {
 			return this.frm
 				.call({
 					doc: this.frm.doc,
@@ -2844,16 +2845,9 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 								tax.cost_center = me.frm.doc.cost_center;
 							}
 						});
-						if (me.frm.doc.shipping_rule && me.frm.doc.taxes) {
-							for (let tax of taxes) {
-								me.frm.add_child("taxes", tax);
-							}
-
-							refresh_field("taxes");
-						} else {
-							me.frm.set_value("taxes", taxes);
-							me.refresh_item_tax_rates();
-						}
+						// the server re-adds the shipping row after the template rows
+						me.frm.set_value("taxes", taxes);
+						me.refresh_item_tax_rates();
 					}
 				},
 			});
@@ -2890,7 +2884,7 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 		if (item_codes.length) {
 			return this.frm.call({
 				method: "erpnext.stock.get_item_details.get_item_tax_info",
-				type: "GET",
+				type: "QUERY",
 				args: {
 					doc: me.frm.doc,
 					tax_category: cstr(me.frm.doc.tax_category),
@@ -2961,7 +2955,7 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 		if (item.item_tax_template) {
 			return this.frm.call({
 				method: "erpnext.stock.get_item_details.get_item_tax_map",
-				type: "GET",
+				type: "QUERY",
 				args: {
 					doc: me.frm.doc,
 					tax_template: item.item_tax_template,
@@ -3249,7 +3243,7 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 
 		frappe.call({
 			method: "erpnext.controllers.stock_controller.check_item_quality_inspection",
-			type: "GET",
+			type: "QUERY",
 			args: {
 				doctype: this.frm.doc.doctype,
 				docstatus: this.frm.doc.docstatus,
@@ -3665,7 +3659,7 @@ erpnext.apply_putaway_rule = (frm, purpose = null) => {
 
 	frappe.call({
 		method: "erpnext.stock.doctype.putaway_rule.putaway_rule.apply_putaway_rule",
-		type: "GET",
+		type: "QUERY",
 		args: {
 			doctype: frm.doctype,
 			items: frm.doc.items,
