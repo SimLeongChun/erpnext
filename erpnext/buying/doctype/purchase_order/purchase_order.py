@@ -22,10 +22,14 @@ from erpnext.buying.utils import validate_for_items
 from erpnext.controllers.buying_controller import BuyingController, get_stock_qty_status_args
 from erpnext.controllers.taxes_and_totals import remove_margin
 from erpnext.manufacturing.doctype.blanket_order.blanket_order import (
+	clear_unticked_blanket_orders,
 	validate_against_blanket_order,
 )
 from erpnext.stock.doctype.item.item import get_last_purchase_details
 from erpnext.stock.stock_balance import get_ordered_qty, update_bin_qty
+from erpnext.subcontracting.doctype.subcontracting_bom.subcontracting_bom import (
+	sync_service_and_finished_good_qty,
+)
 
 form_grid_templates = {"items": "templates/form_grid/item_grid.html"}
 
@@ -198,8 +202,10 @@ class PurchaseOrder(BuyingController):
 		self.set_onload("has_pending_receivable_qty", self.has_pending_receivable_qty())
 
 	def before_validate(self):
+		sync_service_and_finished_good_qty(self)
 		self.set_has_unit_price_items()
 		self.flags.allow_zero_qty = self.has_unit_price_items
+		clear_unticked_blanket_orders(self)
 
 	def validate(self):
 		super().validate()

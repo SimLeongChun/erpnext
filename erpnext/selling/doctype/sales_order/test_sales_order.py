@@ -1239,6 +1239,25 @@ class TestSalesOrder(ERPNextTestSuite):
 		self.assertEqual(updated_total, prev_total + 1400)
 		self.assertNotEqual(updated_total_in_words, prev_total_in_words)
 
+	def test_update_child_refuses_a_new_item_that_is_not_sold(self):
+		so = make_sales_order(item_code="_Test Item", qty=1)
+		not_sold = make_item(properties={"is_sales_item": 0}).name
+		trans_item = json.dumps(
+			[
+				{"docname": so.items[0].name, "item_code": "_Test Item", "qty": 1, "rate": so.items[0].rate},
+				{"item_code": not_sold, "qty": 1, "rate": 10},
+			]
+		)
+
+		self.assertRaisesRegex(
+			frappe.ValidationError,
+			"not marked as sales item",
+			update_child_qty_rate,
+			"Sales Order",
+			trans_item,
+			so.name,
+		)
+
 	def test_update_child_adding_new_item_with_warehouse(self):
 		so = make_sales_order(item_code="_Test Item", qty=4)
 
@@ -4945,6 +4964,20 @@ class TestSalesOrder(ERPNextTestSuite):
 			"Bin", {"item_code": item_code, "warehouse": "_Test Warehouse - _TC"}, "reserved_qty"
 		)
 		self.assertEqual(reserved_qty, 5)
+
+	def test_contact_details_follow_contact_person(self):
+		first, second = (
+			frappe.db.get_value("Contact", {"email_id": email})
+			for email in ("test_contact_customer@example.com", "test_contact_two_customer@example.com")
+		)
+		so = make_sales_order(do_not_save=True)
+		so.contact_person = second
+		so.save()
+		self.assertEqual(so.contact_email, "test_contact_two_customer@example.com")
+
+		so.contact_person = first
+		so.save()
+		self.assertEqual(so.contact_email, "test_contact_customer@example.com")
 
 	def test_sales_order_without_items_raises_mandatory_error(self):
 		so = make_sales_order(do_not_save=True)

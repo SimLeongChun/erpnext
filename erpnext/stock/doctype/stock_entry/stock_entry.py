@@ -21,6 +21,7 @@ from frappe.utils import (
 )
 
 import erpnext
+from erpnext.accounts.default_accounts import COST_OF_GOODS_SOLD, STOCK_ADJUSTMENT, get_default_account
 from erpnext.buying.utils import check_on_hold_or_closed_status
 from erpnext.controllers.taxes_and_totals import init_landed_taxes_and_totals
 from erpnext.manufacturing.doctype.bom.bom import (
@@ -306,6 +307,7 @@ class StockEntry(StockController, SubcontractingInwardController):
 		if self.purpose_cls and hasattr(self.purpose_cls, "before_validate"):
 			self.purpose_cls(self).before_validate()
 
+		self.set_bom_from_work_order()
 		self.set_default_cost_center()
 		self.set_allow_alternative_item()
 
@@ -322,10 +324,21 @@ class StockEntry(StockController, SubcontractingInwardController):
 				if not item.project:
 					item.project = self.project
 
+	def set_bom_from_work_order(self):
+		"""The form locks the BOM to the Work Order's; a Job Card brings its own."""
+		if self.job_card or self.is_fg_conversion or not self.work_order:
+			return
+
+		work_order = frappe.db.get_value(
+			"Work Order", self.work_order, ["bom_no", "track_semi_finished_goods"], as_dict=True
+		)
+		if work_order and not work_order.track_semi_finished_goods:
+			self.bom_no = work_order.bom_no
+
 	def set_default_cost_center(self):
 		for row in self.items:
 			if not row.cost_center:
-				row.cost_center = get_default_cost_center(
+				row.cost_center = self.cost_center or get_default_cost_center(
 					row,
 					row,
 					get_item_group_defaults(row.item_code, self.company),
@@ -2014,24 +2027,16 @@ class StockEntry(StockController, SubcontractingInwardController):
 		if self.purpose == "Material Issue":
 			ret["expense_account"] = item.get("expense_account") or item_group_defaults.get("expense_account")
 		elif self.purpose in ("Subcontracting Delivery", "Subcontracting Return"):
-			ret["expense_account"] = frappe.get_cached_value(
-				"Company", self.company, "default_expense_account"
-			)
+			ret["expense_account"] = get_default_account(self.company, COST_OF_GOODS_SOLD)
 
 		return ret
 
 	def _apply_account_defaults(self, ret):
 		if not ret.get("expense_account"):
-			ret["expense_account"] = frappe.get_cached_value(
-				"Company", self.company, "stock_adjustment_account"
-			)
+			ret["expense_account"] = get_default_account(self.company, STOCK_ADJUSTMENT)
 
-		for company_field, field in {
-			"stock_adjustment_account": "expense_account",
-			"cost_center": "cost_center",
-		}.items():
-			if not ret.get(field):
-				ret[field] = frappe.get_cached_value("Company", self.company, company_field)
+		if not ret.get("cost_center"):
+			ret["cost_center"] = frappe.get_cached_value("Company", self.company, "cost_center")
 
 	def _resolve_subcontract_item(self, args, ret):
 		if not (self.get(self.subcontract_data.order_field) and args.get("item_code")):

@@ -1011,26 +1011,7 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 		var item = frappe.get_doc(cdt, cdn);
 		frappe.model.round_floats_in(item, ["price_list_rate", "discount_percentage"]);
 
-		// check if child doctype is Sales Order Item/Quotation Item and calculate the rate
-		if (
-			(in_list([
-				"Quotation Item",
-				"Sales Order Item",
-				"Delivery Note Item",
-				"Sales Invoice Item",
-				"POS Invoice Item",
-				"Purchase Invoice Item",
-				"Purchase Order Item",
-				"Purchase Receipt Item",
-			]),
-			cdt)
-		)
-			this.apply_pricing_rule_on_item(item);
-		else
-			item.rate = flt(
-				item.price_list_rate * (1 - item.discount_percentage / 100.0),
-				precision("rate", item)
-			);
+		this.apply_pricing_rule_on_item(item);
 
 		// the rate trigger does not run when the rate is unchanged
 		this.set_gross_profit(item);
@@ -2492,23 +2473,6 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 					discount_percentage: d.discount_percentage,
 					discount_amount: d.discount_amount,
 				});
-
-				// if doctype is Quotation Item / Sales Order Iten then add Margin Type and rate in item_list
-				if (
-					(in_list([
-						"Quotation Item",
-						"Sales Order Item",
-						"Delivery Note Item",
-						"Sales Invoice Item",
-						"Purchase Invoice Item",
-						"Purchase Order Item",
-						"Purchase Receipt Item",
-					]),
-					d.doctype)
-				) {
-					item_list[0]["margin_type"] = d.margin_type;
-					item_list[0]["margin_rate_or_amount"] = d.margin_rate_or_amount;
-				}
 			}
 		};
 
