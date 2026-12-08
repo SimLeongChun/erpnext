@@ -2245,12 +2245,7 @@ class StockEntry(StockController, SubcontractingInwardController):
 			validate_job_card_submitted_for_manufacture(job_card)
 
 		precision = frappe.get_precision("Stock Entry Detail", "qty")
-		pending_qty = flt(
-			flt(job_card.get_qty_to_produce())
-			- flt(job_card.manufactured_qty)
-			- flt(job_card.get_consumed_process_loss()),
-			precision,
-		)
+		pending_qty = flt(job_card.qty_left_to_manufacture, precision)
 		finished_qty = flt(sum(flt(d.transfer_qty) for d in self.items if d.is_finished_item), precision)
 		entry_qty = flt(finished_qty + flt(self.process_loss_qty), precision)
 
@@ -2273,7 +2268,7 @@ class StockEntry(StockController, SubcontractingInwardController):
 		belongs to one, else the cumulative operation loss on the work order."""
 		if self.job_card:
 			job_card = frappe.get_doc("Job Card", self.job_card)
-			return max(flt(job_card.process_loss_qty) - flt(job_card.get_consumed_process_loss()), 0)
+			return job_card.unbooked_process_loss_qty
 
 		if self.work_order:
 			work_order = self.pro_doc
@@ -2621,13 +2616,13 @@ def get_pending_fg_qty(work_order, purpose):
 	if purpose == "Disassemble":
 		qty = flt(work_order.produced_qty) - flt(work_order.disassembled_qty)
 	elif purpose == "Material Transfer for Manufacture":
-		qty = flt(work_order.qty) - flt(work_order.material_transferred_for_manufacturing)
+		qty = work_order.target_qty - flt(work_order.material_transferred_for_manufacturing)
 	elif purpose == "Manufacture":
 		transferred_qty = (
 			0 if work_order.skip_transfer else flt(work_order.material_transferred_for_manufacturing)
 		)
 		# extra material transferred is no allowance to produce more
-		planned_qty = min(transferred_qty or flt(work_order.qty), flt(work_order.qty))
+		planned_qty = min(transferred_qty or work_order.target_qty, work_order.target_qty)
 		qty = planned_qty - flt(work_order.produced_qty) - flt(work_order.process_loss_qty)
 	else:
 		qty = flt(work_order.qty) - flt(work_order.produced_qty)
