@@ -28,6 +28,7 @@ from erpnext.accounts.doctype.repost_accounting_ledger.repost_accounting_ledger 
 )
 from erpnext.accounts.doctype.tax_withholding_entry.tax_withholding_entry import SalesTaxWithholding
 from erpnext.accounts.party import get_due_date, get_party_account
+from erpnext.accounts.services.taxes import validate_account_is_not_party_account
 from erpnext.accounts.utils import (
 	pre_submit_validation,
 	refresh_subscription_status,
@@ -52,6 +53,7 @@ from .services.loyalty import LoyaltyService
 from .services.pos import (
 	PartialPaymentValidationError,
 	POSService,
+	check_mode_of_payment_permission,
 	get_all_mode_of_payments,
 	get_mode_of_payment_info,
 	get_mode_of_payments_info,
@@ -442,6 +444,7 @@ class SalesInvoice(SellingController):
 	def validate_income_account(self):
 		for item in self.get("items"):
 			validate_account_head(item.idx, item.income_account, self.company, _("Income"))
+			validate_account_is_not_party_account(item.idx, item.income_account, _("Income"))
 
 	def before_save(self):
 		POSService(self).update_paid_amount()
@@ -970,25 +973,26 @@ class SalesInvoice(SellingController):
 				if frappe.get_value("Customer", self.customer, value[0]):
 					continue
 
-				# service rows flagged skip_delivery never reach a Delivery Note, so don't demand one
-				skip_delivery_rows = self.get_skip_delivery_rows() if key == "Delivery Note" else set()
+				no_dn_rows = self.get_rows_without_delivery_note() if key == "Delivery Note" else set()
 
 				for d in self.get("items"):
-					if d.so_detail in skip_delivery_rows:
+					if d.so_detail in no_dn_rows:
 						continue
 					if d.item_code and not d.get(key.lower().replace(" ", "_")) and not self.get(value[1]):
 						msgprint(
 							_("{0} is mandatory for Item {1}").format(key, d.item_code), raise_exception=1
 						)
 
-	def get_skip_delivery_rows(self):
+	def get_rows_without_delivery_note(self):
+		"""Sales Order rows that never reach a Delivery Note: skip_delivery and drop-ship rows."""
 		so_details = [d.so_detail for d in self.get("items") if d.so_detail]
 		if not so_details:
 			return set()
 		return set(
 			frappe.get_all(
 				"Sales Order Item",
-				filters={"name": ("in", so_details), "skip_delivery": 1},
+				filters={"name": ("in", so_details)},
+				or_filters={"skip_delivery": 1, "delivered_by_supplier": 1},
 				pluck="name",
 			)
 		)
@@ -1215,32 +1219,24 @@ class SalesInvoice(SellingController):
 			return
 
 		updated_delivery_notes = []
+		billed_amounts = self.get_billed_amount_by_dn_detail()
+		dn_item_updates = {}
 
-		SalesInvoiceItem = frappe.qb.DocType("Sales Invoice Item")
-		from frappe.query_builder.functions import Coalesce, Sum
-
+		so_details = []
+		# both can write the same Delivery Note row, so flush each batch before the other starts
 		for d in self.get("items"):
 			if d.dn_detail:
-				query = (
-					frappe.qb.from_(SalesInvoiceItem)
-					.select(Coalesce(Sum(SalesInvoiceItem.amount), 0))
-					.where(SalesInvoiceItem.dn_detail == d.dn_detail)
-					.where(SalesInvoiceItem.docstatus == 1)
-				)
-
-				res = query.run()
-				billed_amt = res[0][0] if res else 0
-
-				frappe.db.set_value(
-					"Delivery Note Item",
-					d.dn_detail,
-					"billed_amt",
-					billed_amt,
-					update_modified=update_modified,
-				)
+				updated_delivery_notes += update_billed_amount_based_on_so(so_details, update_modified)
+				so_details = []
+				dn_item_updates[d.dn_detail] = {"billed_amt": billed_amounts.get(d.dn_detail, 0)}
 				updated_delivery_notes.append(d.delivery_note)
 			elif d.so_detail:
-				updated_delivery_notes += update_billed_amount_based_on_so(d.so_detail, update_modified)
+				frappe.db.bulk_update("Delivery Note Item", dn_item_updates, update_modified=update_modified)
+				dn_item_updates = {}
+				so_details.append(d.so_detail)
+
+		frappe.db.bulk_update("Delivery Note Item", dn_item_updates, update_modified=update_modified)
+		updated_delivery_notes += update_billed_amount_based_on_so(so_details, update_modified)
 
 		updated_delivery_notes = set(updated_delivery_notes)
 		for dn in updated_delivery_notes:
@@ -1256,6 +1252,23 @@ class SalesInvoice(SellingController):
 		)
 		for dn in updated_delivery_notes.union(sibling_delivery_notes):
 			update_billing_percentage_of_returns(dn, already_updated=updated_delivery_notes)
+
+	def get_billed_amount_by_dn_detail(self):
+		dn_details = [d.dn_detail for d in self.get("items") if d.dn_detail]
+		if not dn_details:
+			return {}
+
+		from frappe.query_builder.functions import Coalesce, Sum
+
+		SalesInvoiceItem = frappe.qb.DocType("Sales Invoice Item")
+		return frappe._dict(
+			frappe.qb.from_(SalesInvoiceItem)
+			.select(SalesInvoiceItem.dn_detail, Coalesce(Sum(SalesInvoiceItem.amount), 0))
+			.where(SalesInvoiceItem.dn_detail.isin(dn_details))
+			.where(SalesInvoiceItem.docstatus == 1)
+			.groupby(SalesInvoiceItem.dn_detail)
+			.run()
+		)
 
 	def on_recurring(self, reference_doc, auto_repeat_doc):
 		super().on_recurring(reference_doc, auto_repeat_doc)
@@ -1389,8 +1402,10 @@ def make_regional_gl_entries(gl_entries, doc):
 @frappe.whitelist()
 def get_bank_cash_account(mode_of_payment: str, company: str) -> dict:
 	frappe.has_permission("Company", "select", company, throw=True)
-	frappe.has_permission("Mode of Payment", "select", mode_of_payment, throw=True)
-	return _get_bank_cash_account(mode_of_payment, company)
+	check_mode_of_payment_permission(mode_of_payment)
+	result = _get_bank_cash_account(mode_of_payment, company)
+	frappe.has_permission("Account", "select", result["account"], throw=True)
+	return result
 
 
 @frappe.whitelist()

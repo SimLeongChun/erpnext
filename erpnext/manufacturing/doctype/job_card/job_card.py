@@ -1393,7 +1393,14 @@ class JobCard(Document):
 		job_cards = self.get_submitted_operation_job_cards()
 		completed_qty = get_semi_fg_completed_qty(job_cards)
 
-		frappe.db.set_value("Work Order Operation", self.operation_id, "completed_qty", completed_qty)
+		operation = next(row for row in work_order.operations if row.name == self.operation_id)
+		operation.completed_qty = completed_qty
+		work_order.update_operation_status()
+		frappe.db.set_value(
+			"Work Order Operation",
+			self.operation_id,
+			{"completed_qty": completed_qty, "status": operation.status},
+		)
 		if self.finished_good and work_order.production_item == self.finished_good:
 			work_order.db_set("produced_qty", sum(flt(row.manufactured_qty) for row in job_cards))
 			if work_order.production_plan:
@@ -1553,6 +1560,7 @@ class JobCard(Document):
 	def set_transferred_qty_in_job_card_item(self, ste_doc):
 		job_card_items_transferred_qty = self.get_job_card_items_transferred_qty(ste_doc) or {}
 		allow_excess = frappe.db.get_single_value("Manufacturing Settings", "job_card_excess_transfer")
+		required_qty_map = {d.name: d.required_qty for d in self.items}
 
 		for row in ste_doc.items:
 			if not row.job_card_item:
@@ -1563,7 +1571,9 @@ class JobCard(Document):
 				self.throw_components_already_returned()
 
 			if not allow_excess:
-				self.validate_over_transfer(ste_doc, row, transferred_qty)
+				self.validate_over_transfer(
+					ste_doc, row, transferred_qty, required_qty_map.get(row.job_card_item)
+				)
 
 			frappe.db.set_value("Job Card Item", row.job_card_item, "transferred_qty", flt(transferred_qty))
 
@@ -1597,9 +1607,8 @@ class JobCard(Document):
 
 		return frappe._dict(query.run(as_list=True))
 
-	def validate_over_transfer(self, ste_doc, row, transferred_qty):
+	def validate_over_transfer(self, ste_doc, row, transferred_qty, required_qty):
 		"Block over transfer of items if not allowed in settings."
-		required_qty = frappe.db.get_value("Job Card Item", row.job_card_item, "required_qty")
 		if flt(transferred_qty) > flt(required_qty):
 			frappe.throw(
 				_(

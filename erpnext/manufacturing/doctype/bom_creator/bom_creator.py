@@ -28,7 +28,7 @@ MAPPING_FIELDS = (
 	"bom_no",
 	"is_phantom_item",
 	"sourced_by_supplier",
-	"operation",
+	"operation_id",
 	"instruction",
 )
 
@@ -63,6 +63,7 @@ class BOMCreator(Document):
 		item_group: DF.Link | None
 		item_name: DF.Data | None
 		items: DF.Table[BOMCreatorItem]
+		manufacturing_type: DF.Literal["Discrete", "Process"]
 		materials: DF.Table[BOMCreatorMaterial]
 		naming_series: DF.Literal["BOM-CRE-.YYYY.-"]
 		operations: DF.Table[BOMCreatorOperation]
@@ -77,14 +78,13 @@ class BOMCreator(Document):
 		remarks: DF.TextEditor | None
 		revision: DF.Int
 		rm_cost_as_per: DF.Literal["Valuation Rate", "Last Purchase Rate", "Price List"]
-		routing: DF.Link | None
 		set_rate_based_on_warehouse: DF.Check
 		skip_semi_finished_goods: DF.Check
 		status: DF.Literal[
 			"Draft", "Submitted", "In Progress", "Completed", "Failed", "Superseded", "Cancelled"
 		]
-		track_semi_finished_goods: DF.Check
 		uom: DF.Link | None
+		with_operations: DF.Check
 	# end: auto-generated types
 
 	def validate(self):
@@ -98,14 +98,27 @@ class BOMCreator(Document):
 		self.validate_part_models()
 		self.validate_existing_boms()
 		self.validate_finished_good()
+		self.set_operation_settings()
 		self.validate_operations_enabled_in_manufacturing_settings()
 		OperationPlan(self).validate()
+		self.validate_part_operations()
 		self.set_revision_changes()
 		MaterialCost(self).set_costs()
 		self.set_status()
 
+	def on_update(self):
+		self.show_bom_problems()
+
+	def show_bom_problems(self):
+		problems = self.get_bom_plan().get_problems()
+		if problems:
+			frappe.msgprint(
+				"<br>".join([bold(_("Fix these before creating BOMs")), *problems]),
+				indicator="orange",
+				alert=True,
+			)
+
 	def before_submit(self):
-		self.validate_operations_have_routing()
 		OperationPlan(self).validate_semi_finished_goods_are_used()
 
 	def on_submit(self):
@@ -119,13 +132,16 @@ class BOMCreator(Document):
 		self.reset_parts_with_changed_item()
 		self.validate_part_models()
 		self.validate_existing_boms()
+		self.set_operation_settings()
 		self.validate_operations_enabled_in_manufacturing_settings()
 		OperationPlan(self).validate()
+		self.validate_part_operations()
 		self.set_revision_changes()
 		MaterialCost(self).set_costs()
 
 	def on_update_after_submit(self):
 		self.set_status(save=True)
+		self.show_bom_problems()
 
 	def before_cancel(self):
 		self.set_status()
@@ -164,9 +180,13 @@ class BOMCreator(Document):
 		if not self.design_name:
 			frappe.throw(_("Set the Design Name or the Finished Good."), title=_("Missing Design Name"))
 
+	@property
+	def is_process_manufacturing(self) -> bool:
+		return self.manufacturing_type == "Process"
+
 	def validate_finished_good(self):
-		if self.is_phantom and self.track_semi_finished_goods:
-			frappe.throw(_("A phantom BOM cannot use 'Process Manufacturing'."))
+		if self.is_phantom and (self.is_process_manufacturing or self.with_operations):
+			frappe.throw(_("A phantom BOM cannot have operations or use process manufacturing."))
 
 		if not self.item_code:
 			return
@@ -179,17 +199,30 @@ class BOMCreator(Document):
 				_("Non-phantom BOM cannot be created for non-stock item {0}.").format(self.item_code)
 			)
 
-	def validate_operations_have_routing(self):
-		if self.is_phantom or self.routing or self.track_semi_finished_goods:
+	def set_operation_settings(self):
+		"""Process manufacturing always has operations. A discrete design keeps only what its BOMs use."""
+		if self.is_process_manufacturing:
+			self.with_operations = 1
 			return
 
+		self.set("materials", [])
+		if self.with_operations:
+			return
+
+		self.skip_semi_finished_goods = 0
+		self.set("operations", [])
 		for row in self.items:
-			if row.operation:
+			row.operation_id = 0
+
+	def validate_part_operations(self):
+		operation_ids = {(cint(row.bom_node_id), cint(row.operation_id)) for row in self.operations}
+		for row in self.items:
+			if row.operation_id and (cint(row.parent_node_id), cint(row.operation_id)) not in operation_ids:
 				frappe.throw(
-					_(
-						"Row #{0}: Item {1} has Operation {2}. Set a Routing to create BOMs with operations."
-					).format(row.idx, bold(row.item_code), bold(row.operation)),
-					title=_("Routing Required"),
+					_("Row #{0}: the operation of part {1} is not an operation of its assembly.").format(
+						row.idx, bold(row.part_name or row.part_number)
+					),
+					title=_("Invalid Operation"),
 				)
 
 	def validate_operations_enabled_in_manufacturing_settings(self):
@@ -211,17 +244,13 @@ class BOMCreator(Document):
 		)
 
 	def get_operations_field_label(self) -> str | None:
-		if self.is_phantom:
+		if self.is_phantom or not self.with_operations:
 			return None
 
-		if self.track_semi_finished_goods:
-			return self.meta.get_translated_label("track_semi_finished_goods")
+		if self.is_process_manufacturing:
+			return _("Process Manufacturing")
 
-		if self.routing:
-			return self.meta.get_translated_label("routing")
-
-		if any(row.operation for row in self.items):
-			return frappe.get_meta("BOM Creator Item").get_translated_label("operation")
+		return self.meta.get_translated_label("with_operations")
 
 	def import_design_file(self):
 		design = read_design_file(self.design_file)
@@ -450,7 +479,7 @@ class BOMCreator(Document):
 		return revision.name
 
 	def get_bom_plan(self) -> OperationPlan | PartTreePlan:
-		return OperationPlan(self) if self.track_semi_finished_goods else PartTreePlan(self)
+		return OperationPlan(self) if self.is_process_manufacturing else PartTreePlan(self)
 
 	def get_used_parts(self) -> list:
 		node_ids = self.get_bom_plan().get_used_node_ids()
@@ -489,6 +518,8 @@ class BOMCreator(Document):
 	def enqueue_create_boms(self):
 		self.check_permission("submit")
 		frappe.has_permission("BOM", "submit", throw=True)
+		if any(row.is_subcontracted for row in self.operations):
+			frappe.has_permission("Subcontracting BOM", "create", throw=True)
 		self.validate_can_create_boms()
 		self.get_bom_plan().validate_can_make_boms()
 		self.db_set({"status": "In Progress", "error_log": None}, notify=True)
@@ -536,13 +567,54 @@ class BOMCreator(Document):
 @frappe.whitelist()
 def get_bom_tree(bom_no: str, include_sub_assemblies: bool = False) -> list[dict]:
 	frappe.has_permission("BOM", "read", doc=bom_no, throw=True)
-	return get_bom_rows(bom_no, sbool(include_sub_assemblies), {bom_no})
+	# stored name of the root, and the usual error if it does not exist; sub-BOM links are stored names
+	bom_no = frappe.get_doc("BOM", bom_no).name
+	include_sub_assemblies = sbool(include_sub_assemblies)
+	boms = get_bom_items_tree(bom_no, include_sub_assemblies)
+	return get_bom_rows(bom_no, include_sub_assemblies, {bom_no}, boms)
 
 
-def get_bom_rows(bom_no: str, include_sub_assemblies: bool, visited: set) -> list[dict]:
-	bom = frappe.get_doc("BOM", bom_no)
+def get_bom_items_tree(bom_no: str, include_sub_assemblies: bool) -> dict[str, frappe._dict]:
+	"""Return quantity and items of the BOM and its sub-assembly BOMs, one level per query."""
+	boms = {}
+	level = {bom_no}
+	while level:
+		quantities = frappe.get_all(
+			"BOM", filters={"name": ["in", list(level)]}, fields=["name", "quantity"], as_list=True
+		)
+		boms.update({name: frappe._dict(quantity=quantity, bom_items=[]) for name, quantity in quantities})
+		items = frappe.get_all(
+			"BOM Item",
+			filters={"parent": ["in", list(level)], "parenttype": "BOM", "parentfield": "items"},
+			fields=[
+				"parent",
+				"item_code",
+				"item_name",
+				"description",
+				"qty",
+				"uom",
+				"conversion_factor",
+				"do_not_explode",
+				"bom_no",
+				"is_phantom_item",
+				"sourced_by_supplier",
+			],
+			order_by="idx",
+		)
+		for item in items:
+			boms[item.parent].bom_items.append(item)
+
+		level = (
+			{item.bom_no for item in items if item.bom_no} - boms.keys() if include_sub_assemblies else set()
+		)
+
+	return boms
+
+
+def get_bom_rows(bom_no: str, include_sub_assemblies: bool, visited: set, boms: dict) -> list[dict]:
+	bom = boms[bom_no]
 	rows = []
-	for item in bom.items:
+	for item in bom.bom_items:
 		expand = include_sub_assemblies and item.bom_no and item.bom_no not in visited
 		if expand:
 			frappe.has_permission("BOM", "read", doc=item.bom_no, throw=True)
@@ -559,7 +631,7 @@ def get_bom_rows(bom_no: str, include_sub_assemblies: bool, visited: set) -> lis
 				"bom_no": "" if expand else item.bom_no,
 				"is_phantom_item": item.is_phantom_item,
 				"sourced_by_supplier": item.sourced_by_supplier,
-				"children": get_bom_rows(item.bom_no, True, visited | {item.bom_no}) if expand else [],
+				"children": get_bom_rows(item.bom_no, True, visited | {item.bom_no}, boms) if expand else [],
 			}
 		)
 
