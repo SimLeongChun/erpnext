@@ -17,13 +17,24 @@ erpnext.PointOfSale.Controller = class {
 	}
 
 	check_opening_entry() {
-		this.fetch_opening_entry().then((r) => {
+		this.fetch_opening_entry().then(async (r) => {
 			if (r.message.length) {
 				// assuming only one opening voucher is available for the current user
 				this.prepare_app_defaults(r.message[0]);
-			} else {
+			} else if (await this.get_invoice_doctype()) {
 				this.create_opening_voucher();
 			}
+		});
+	}
+
+	async get_invoice_doctype() {
+		const invoice_doctype = await frappe.db.get_single_value("POS Settings", "invoice_type");
+		if (frappe.model.can_create(invoice_doctype)) return invoice_doctype;
+
+		frappe.msgprint({
+			title: __("Not Permitted"),
+			message: __("You do not have permission to create {0}.", [__(invoice_doctype)]),
+			indicator: "red",
 		});
 	}
 
@@ -134,7 +145,8 @@ erpnext.PointOfSale.Controller = class {
 			this.allow_negative_stock = flt(message.allow_negative_stock) || false;
 		});
 
-		const invoice_doctype = await frappe.db.get_single_value("POS Settings", "invoice_type");
+		const invoice_doctype = await this.get_invoice_doctype();
+		if (!invoice_doctype) return;
 
 		frappe.call({
 			method: "erpnext.selling.page.point_of_sale.point_of_sale.get_pos_profile_data",
@@ -199,7 +211,8 @@ erpnext.PointOfSale.Controller = class {
 	}
 
 	check_outdated_pos_opening_entry() {
-		if (frappe.datetime.get_day_diff(frappe.datetime.get_today(), this.pos_opening_time.slice(0, 10))) {
+		const today = frappe.datetime.system_datetime().slice(0, 10);
+		if (frappe.datetime.get_day_diff(today, this.pos_opening_time.slice(0, 10))) {
 			frappe.msgprint({
 				title: __("Outdated POS Opening Entry"),
 				message: __(
@@ -314,7 +327,7 @@ erpnext.PointOfSale.Controller = class {
 		voucher.user = frappe.session.user;
 		voucher.company = this.frm.doc.company;
 		voucher.pos_opening_entry = this.pos_opening;
-		voucher.period_end_date = frappe.datetime.now_datetime();
+		voucher.period_end_date = frappe.datetime.system_datetime();
 		voucher.posting_date = frappe.datetime.now_date();
 		voucher.posting_time = frappe.datetime.now_time();
 		frappe.set_route("Form", "POS Closing Entry", voucher.name);
