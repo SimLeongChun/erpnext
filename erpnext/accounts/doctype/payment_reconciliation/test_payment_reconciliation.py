@@ -281,6 +281,21 @@ class TestPaymentReconciliation(ERPNextTestSuite):
 		je.submit()
 		return je
 
+	def create_foreign_currency_payment_entry(self, debtors_account, exchange_rate):
+		pe = create_payment_entry(
+			company=self.company,
+			payment_type="Receive",
+			party_type="Customer",
+			party=self.customer_usd,
+			paid_from=debtors_account,
+			paid_to=self.bank,
+			paid_amount=100,
+		)
+		pe.source_exchange_rate = exchange_rate
+		pe.received_amount = 100 * exchange_rate
+		pe.save().submit()
+		return pe
+
 	def test_voucher_outstanding_metadata_comes_from_one_ledger_entry(self):
 		"""cost_center and remarks must describe the same Payment Ledger Entry.
 
@@ -1590,8 +1605,16 @@ class TestPaymentReconciliation(ERPNextTestSuite):
 			company=self.company,
 		)
 
+		for make_payment in (
+			self.create_foreign_currency_journal_payment,
+			self.create_foreign_currency_payment_entry,
+		):
+			with self.subTest(payment=make_payment.__name__):
+				self.assert_difference_account_override(make_payment, loss_account, override_account)
+
+	def assert_difference_account_override(self, make_payment, loss_account, override_account):
 		si = self.create_foreign_currency_sales_invoice(conversion_rate=85)
-		self.create_foreign_currency_journal_payment(self.debtors_usd, exchange_rate=80)
+		make_payment(self.debtors_usd, exchange_rate=80)
 
 		pr = self.create_payment_reconciliation()
 		pr.party = self.customer_usd
@@ -2170,6 +2193,42 @@ class TestPaymentReconciliation(ERPNextTestSuite):
 		self.assertEqual(pay.total_allocated_amount, 2000)
 		self.assertEqual(pay.unallocated_amount, 1000)
 		self.assertEqual(pay.difference_amount, 0)
+
+	def test_split_order_advance_with_fractional_amounts(self):
+		from erpnext.accounts.utils import update_reference_in_payment_entry
+
+		self.supplier = "_Test Supplier"
+		pi1 = self.create_purchase_invoice(rate=127.54, do_not_save=True)
+		pi2 = self.create_purchase_invoice(rate=247.72, do_not_save=True)
+		po = self.create_purchase_order(rate=375.26, do_not_save=True)
+		for doc in (pi1, pi2, po):
+			doc.disable_rounded_total = 1
+			doc.save().submit()
+
+		pay = get_payment_entry(po.doctype, po.name).save().submit()
+
+		over_allocation = frappe._dict(
+			voucher_detail_no=pay.references[0].name,
+			against_voucher_type=pi1.doctype,
+			against_voucher=pi1.name,
+			allocated_amount=375.27,
+		)
+		with self.assertRaisesRegex(frappe.ValidationError, "only .* is remaining"):
+			update_reference_in_payment_entry(over_allocation, frappe.get_doc(pay.doctype, pay.name))
+
+		pr = self.create_payment_reconciliation(party_is_customer=False)
+		pr.get_unreconciled_entries()
+		invoices = [x.as_dict() for x in pr.invoices]
+		payments = [x.as_dict() for x in pr.payments]
+		pr.allocate_entries(frappe._dict({"invoices": invoices, "payments": payments}))
+		self.assertEqual([x.allocated_amount for x in pr.allocation], [127.54, 247.72])
+		pr.reconcile()
+
+		pay.reload()
+		self.assertEqual(
+			[(x.reference_name, x.allocated_amount) for x in pay.references],
+			[(pi1.name, 127.54), (pi2.name, 247.72)],
+		)
 
 	def test_rounding_of_unallocated_amount(self):
 		self.supplier = "_Test Supplier USD"
