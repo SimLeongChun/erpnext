@@ -1448,6 +1448,10 @@ class TestDeliveryNote(ERPNextTestSuite):
 		update_delivery_note_status(dn.name, "Closed")
 		self.assertEqual(frappe.db.get_value("Delivery Note", dn.name, "status"), "Closed")
 
+		# The original instance still has the status from before the Delivery Note was closed.
+		dn.update_billing_percentage()
+		self.assertEqual(frappe.db.get_value("Delivery Note", dn.name, "status"), "Closed")
+
 		# Check cancelling closed delivery note
 		dn.load_from_db()
 		dn.cancel()
@@ -6684,6 +6688,61 @@ class TestDeliveryNote(ERPNextTestSuite):
 			"Delivery Note", sales_return.name, "name", 0, 20, {"is_return": 1}
 		)
 		self.assertFalse(to_bill)
+
+	def test_sibling_returns_share_settlement_reads(self):
+		"""Refreshing unchanged returns shares settlement queries and writes nothing."""
+		from frappe.tests import IntegrationTestCase
+
+		from erpnext.stock.doctype.delivery_note.mapper import make_sales_return
+		from erpnext.stock.doctype.delivery_note.services.billing_status import (
+			update_billing_percentage_of_returns,
+		)
+
+		so = make_sales_order(qty=50)
+		deliveries = []
+		returns = []
+		for _ in range(4):
+			delivery = create_dn_against_so(so.name, delivered_qty=5)
+			deliveries.append(delivery.name)
+			sales_return = make_sales_return(delivery.name)
+			sales_return.items[0].qty = -1
+			sales_return.submit()
+			returns.append(sales_return.name)
+
+		invoice = make_sales_invoice(deliveries[0])
+		self.assertEqual(invoice.items[0].qty, 4)
+		invoice.submit()
+
+		def return_statuses():
+			return {
+				row.name: (row.per_billed, row.status, row.modified)
+				for row in frappe.get_all(
+					"Delivery Note",
+					filters={"name": ("in", returns)},
+					fields=["name", "per_billed", "status", "modified"],
+				)
+			}
+
+		before = return_statuses()
+		self.assertEqual(before[returns[0]][:2], (100, "Completed"))
+		for name in returns[1:]:
+			self.assertEqual(before[name][:2], (0, "Return"))
+
+		# Allow shared settlement reads plus one document load (parent and six child
+		# tables) and two billing queries per return.
+		with (
+			IntegrationTestCase.assertQueryCount(self, 10 + 9 * len(returns)),
+			IntegrationTestCase.assertQueryCount(self, 0, query_type=("update",)),
+		):
+			update_billing_percentage_of_returns(set(deliveries), already_updated=set())
+
+		self.assertEqual(return_statuses(), before)
+
+		invoice.reload()
+		invoice.cancel()
+		after_cancel = return_statuses()
+		for name in returns:
+			self.assertEqual(after_cancel[name][:2], (0, "Return"))
 
 	def test_inter_company_receipt_converts_returned_stock_qty(self):
 		from erpnext.stock.doctype.delivery_note.mapper import (
