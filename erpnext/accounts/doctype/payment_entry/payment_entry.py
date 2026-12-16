@@ -1484,8 +1484,10 @@ class PaymentEntry(AccountsController):
 		allocated_rows = self.get("references", {"allocated_amount": ["not in", [0, None, ""]]})
 		self.flags.removed_unallocated_references = len(self.get("references")) - len(allocated_rows)
 		self.set("references", allocated_rows)
-		for idx, row in enumerate(self.references, start=1):
-			row.idx = idx
+		# Exchange gain/loss journals link to a submitted entry's rows by idx
+		if self.docstatus == 0:
+			for idx, row in enumerate(self.references, start=1):
+				row.idx = idx
 		# A new document has no rows yet; the delete would only take gap locks that deadlock concurrent inserts.
 		if not self.is_new():
 			frappe.db.delete("Payment Entry Reference", {"parent": self.name, "allocated_amount": 0})
@@ -2968,13 +2970,19 @@ def get_reference_details(
 		if reverse_payment_details := frappe.db.get_all(
 			"Payment Entry",
 			filters={"name": reference_name},
-			fields=["payment_type", "party_type"],
+			fields=["payment_type", "party_type", "source_exchange_rate", "target_exchange_rate"],
 		)[0]:
 			payment_type = reverse_payment_details.payment_type
 			account_type = frappe.db.get_value(
 				"Party Type", reverse_payment_details.party_type, "account_type"
 			)
-		exchange_rate = 1
+			# rate of the party account side of the reverse payment
+			exchange_rate = (
+				reverse_payment_details.source_exchange_rate
+				if payment_type == "Receive"
+				else reverse_payment_details.target_exchange_rate
+			)
+		exchange_rate = exchange_rate or 1
 
 	elif reference_doctype != "Journal Entry":
 		if not total_amount:
