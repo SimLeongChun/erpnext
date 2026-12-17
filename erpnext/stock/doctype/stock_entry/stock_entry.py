@@ -454,6 +454,8 @@ class StockEntry(StockController, SubcontractingInwardController):
 		validation.validate_serialized_batch()
 		self.calculate_rate_and_amount()
 		validate_putaway_capacity(self)
+		# validate() does not call super(), so the shared check runs here
+		self.validate_inventory_dimension_mandatory()
 		self.validate_closed_subcontracting_order()
 		super().validate_subcontracting_inward()
 
@@ -553,6 +555,7 @@ class StockEntry(StockController, SubcontractingInwardController):
 		# before the negative-stock guard runs in update_stock_ledger().
 		self.update_wo_reservation_for_subcontracting()
 		self.update_stock_ledger()
+		self.validate_future_batch_quantity()
 		# finished good serial / batch nos exist only after the stock ledger is posted
 		set_fg_mapping_on_submit(self)
 		self.make_stock_reserve_for_wip_and_fg()

@@ -165,6 +165,7 @@ frappe.ui.form.on("Work Order", {
 					frm: frm,
 					child_docname: "required_items",
 					warehouse_field: "source_warehouse",
+					available_qty_field: "available_qty_at_source_warehouse",
 					child_doctype: "Work Order Item",
 					original_item_field: "original_item",
 					condition: (d) => {
@@ -877,6 +878,9 @@ frappe.ui.form.on("Work Order Item", {
 							allow_alternative_item: r.message.allow_alternative_item,
 							include_item_in_manufacturing: r.message.include_item_in_manufacturing,
 						});
+						// warehouse may be unchanged, so its qty is not refreshed by set_value
+						frm.script_manager.trigger("source_warehouse", cdt, cdn);
+						frm.refresh_field("required_items");
 					}
 				},
 			});
@@ -1228,6 +1232,7 @@ erpnext.work_order = {
 	},
 
 	get_max_requestable_qty: (frm) => {
+		const target_ratio = erpnext.work_order.get_target_qty(frm) / flt(frm.doc.qty);
 		const required = {};
 		const covered = {};
 		(frm.doc.required_items || []).forEach((row) => {
@@ -1241,7 +1246,7 @@ erpnext.work_order = {
 		let max_fraction = 0;
 		Object.keys(required).forEach((item_code) => {
 			if (required[item_code] <= 0) return;
-			const pending = required[item_code] - covered[item_code];
+			const pending = required[item_code] * target_ratio - covered[item_code];
 			max_fraction = Math.max(max_fraction, pending / required[item_code]);
 		});
 		// round up, so a pending qty below the qty precision is still requestable;

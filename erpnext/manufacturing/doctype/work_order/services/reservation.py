@@ -14,7 +14,7 @@ from collections import defaultdict
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.query_builder import Case, Order
+from frappe.query_builder import Case, CustomFunction, Order
 from frappe.query_builder.functions import IfNull, Sum
 from frappe.utils import cint, flt, parse_json
 from pypika import functions as fn
@@ -787,21 +787,21 @@ def get_reserved_qty_for_production(item_code: str, warehouse: str) -> float:
 	"""Get total reserved quantity for any item in specified warehouse"""
 	wo = frappe.qb.DocType("Work Order")
 	wo_item = frappe.qb.DocType("Work Order Item")
+	stock_uom = frappe.get_cached_value("Item", item_code, "stock_uom")
+	round_up = cint(frappe.get_cached_value("UOM", stock_uom, "must_be_whole_number"))
+	required_qty = _target_required_qty(wo, wo_item, round_up)
 
 	query = (
 		frappe.qb.from_(wo)
 		.from_(wo_item)
-		.select(Sum(_production_reserved_qty_field(wo, wo_item)))
+		.select(Sum(_production_reserved_qty_field(wo, wo_item, required_qty)))
 		.where(
 			(wo_item.item_code == item_code)
 			& (wo_item.parent == wo.name)
 			& (wo.docstatus == 1)
 			& (wo_item.source_warehouse == warehouse)
 			& (wo.status.notin(["Stopped", "Completed", "Closed"]))
-			& (
-				(wo_item.required_qty > wo_item.transferred_qty)
-				| (wo_item.required_qty > wo_item.consumed_qty)
-			)
+			& ((required_qty > wo_item.transferred_qty) | (required_qty > wo_item.consumed_qty))
 			& ExistsCriterion(_earlier_operation_making_item(wo, wo_item)).negate()
 		)
 	)
@@ -822,17 +822,32 @@ def _earlier_operation_making_item(wo, wo_item):
 	)
 
 
-def _production_reserved_qty_field(wo, wo_item):
-	qty_field = Case()
-	qty_field = qty_field.when(
-		(wo.skip_transfer == 0) & (wo_item.transferred_qty > wo_item.required_qty), 0.0
+def _target_required_qty(wo, wo_item, round_up):
+	"""Required qty for the Work Order's target qty, which includes lost qty it makes again.
+	A whole number UOM rounds it up, as `WorkOrder.get_required_qty_for_target` does."""
+	target_required_qty = wo_item.required_qty * (wo.qty + wo.process_loss_qty) / wo.qty
+	if round_up:
+		target_required_qty = CustomFunction("CEIL", ["qty"])(target_required_qty)
+
+	return (
+		Case()
+		.when(
+			(wo.complete_work_order_based_on == "Manufactured Qty") & (wo.process_loss_qty > 0),
+			target_required_qty,
+		)
+		.else_(wo_item.required_qty)
 	)
-	qty_field = qty_field.when(wo.skip_transfer == 0, wo_item.required_qty - wo_item.transferred_qty)
-	qty_field = qty_field.when(wo_item.consumed_qty > wo_item.required_qty, 0.0)
-	qty_field = qty_field.else_(wo_item.required_qty - wo_item.consumed_qty)
+
+
+def _production_reserved_qty_field(wo, wo_item, required_qty):
+	qty_field = Case()
+	qty_field = qty_field.when((wo.skip_transfer == 0) & (wo_item.transferred_qty > required_qty), 0.0)
+	qty_field = qty_field.when(wo.skip_transfer == 0, required_qty - wo_item.transferred_qty)
+	qty_field = qty_field.when(wo_item.consumed_qty > required_qty, 0.0)
+	qty_field = qty_field.else_(required_qty - wo_item.consumed_qty)
 	# what Subcontracting Orders took over is their demand, not the Work Order's, even when they
 	# send what the Work Order already transferred
-	not_subcontracted = wo_item.required_qty - wo_item.subcontracted_qty
+	not_subcontracted = required_qty - wo_item.subcontracted_qty
 	return (
 		Case()
 		.when(not_subcontracted <= 0, 0.0)
