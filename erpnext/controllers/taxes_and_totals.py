@@ -1220,6 +1220,10 @@ class calculate_taxes_and_totals:
 
 			self.doc.total_advance = flt(total_allocated_amount, self.doc.precision("total_advance"))
 
+			# auto write-off is recalculated below, so its saved value must not shrink the limit
+			if self.doc.get("write_off_outstanding_amount_automatically"):
+				self.doc.write_off_amount = 0
+
 			grand_total = self.doc.rounded_total or self.doc.grand_total
 
 			if self.doc.party_account_currency == self.doc.currency:
@@ -1236,15 +1240,12 @@ class calculate_taxes_and_totals:
 					- base_write_off_amount
 				)
 
-			if invoice_total > 0 and self.doc.total_advance > invoice_total:
+			if invoice_total >= 0 and self.doc.total_advance > invoice_total:
 				frappe.throw(
 					_("Advance amount cannot be greater than {0} {1}").format(
 						self.doc.party_account_currency, invoice_total
 					)
 				)
-
-			if self.doc.get("write_off_outstanding_amount_automatically"):
-				self.doc.write_off_amount = 0
 
 			self.calculate_outstanding_amount()
 			self.calculate_write_off_amount()
@@ -1298,15 +1299,28 @@ class calculate_taxes_and_totals:
 					self.doc.precision("base_grand_total"),
 				)
 
+			if (
+				self.doc.doctype == "Sales Invoice"
+				and self.doc.get("is_pos")
+				and self.doc.get("is_return")
+				and not self.doc.flags.is_consolidated
+			):
+				self.set_total_amount_to_default_mop()
+				self.calculate_paid_amount()
+
 			self.doc.round_floats_in(self.doc, ["paid_amount"])
 			change_amount = 0
+			change_adjustment = 0
 
 			if self.doc.doctype == "Sales Invoice" and not self.doc.get("is_return"):
 				self.calculate_change_amount()
-				change_amount = (
-					self.doc.change_amount
-					if self.doc.party_account_currency == self.doc.currency
-					else self.doc.base_change_amount
+				in_party_currency = self.doc.party_account_currency == self.doc.currency
+				change_amount = self.doc.change_amount if in_party_currency else self.doc.base_change_amount
+				# the part of the payment the store kept instead of handing it back as change
+				change_adjustment = (
+					self.doc.get("change_adjustment")
+					if in_party_currency
+					else self.doc.get("base_change_adjustment")
 				)
 
 			paid_amount = (
@@ -1316,7 +1330,7 @@ class calculate_taxes_and_totals:
 			)
 
 			self.doc.outstanding_amount = flt(
-				total_amount_to_pay - flt(paid_amount) + flt(change_amount),
+				total_amount_to_pay - flt(paid_amount) + flt(change_amount) + flt(change_adjustment),
 				self.doc.precision("outstanding_amount"),
 			)
 
@@ -1331,15 +1345,6 @@ class calculate_taxes_and_totals:
 				)
 				if write_off_limit and abs(self.doc.outstanding_amount) <= write_off_limit:
 					self.doc.write_off_outstanding_amount_automatically = 1
-
-			if (
-				self.doc.doctype == "Sales Invoice"
-				and self.doc.get("is_pos")
-				and self.doc.get("is_return")
-				and not self.doc.flags.is_consolidated
-			):
-				self.set_total_amount_to_default_mop(total_amount_to_pay)
-				self.calculate_paid_amount()
 
 	def calculate_paid_amount(self):
 		paid_amount = base_paid_amount = 0.0
@@ -1368,6 +1373,7 @@ class calculate_taxes_and_totals:
 		self.doc.base_change_amount = 0.0
 		grand_total = self.doc.rounded_total or self.doc.grand_total
 		base_grand_total = self.doc.base_rounded_total or self.doc.base_grand_total
+		change_adjustment, base_change_adjustment = self.get_change_adjustment()
 
 		if (
 			self.doc.doctype == "Sales Invoice"
@@ -1376,12 +1382,25 @@ class calculate_taxes_and_totals:
 			and any(d.type == "Cash" for d in self.doc.payments)
 		):
 			self.doc.change_amount = flt(
-				self.doc.paid_amount - grand_total, self.doc.precision("change_amount")
+				self.doc.paid_amount - grand_total - change_adjustment, self.doc.precision("change_amount")
 			)
 
 			self.doc.base_change_amount = flt(
-				self.doc.base_paid_amount - base_grand_total, self.doc.precision("base_change_amount")
+				self.doc.base_paid_amount - base_grand_total - base_change_adjustment,
+				self.doc.precision("base_change_amount"),
 			)
+
+	def get_change_adjustment(self) -> tuple[float, float]:
+		"""Change kept by the store (positive) or extra change given (negative), in both currencies."""
+		if not self.doc.meta.has_field("change_adjustment"):
+			return 0.0, 0.0
+
+		self.doc.change_adjustment = flt(self.doc.change_adjustment, self.doc.precision("change_adjustment"))
+		self.doc.base_change_adjustment = flt(
+			self.doc.change_adjustment * self.doc.conversion_rate,
+			self.doc.precision("base_change_adjustment"),
+		)
+		return self.doc.change_adjustment, self.doc.base_change_adjustment
 
 	def calculate_write_off_amount(self):
 		if self.doc.get("write_off_outstanding_amount_automatically"):
@@ -1398,18 +1417,28 @@ class calculate_taxes_and_totals:
 	def set_item_wise_tax_breakup(self):
 		self.doc.other_charges_calculation = get_itemised_tax_breakup_html(self.doc)
 
-	def set_total_amount_to_default_mop(self, total_amount_to_pay):
-		total_paid_amount = 0
-		for payment in self.doc.get("payments"):
-			total_paid_amount += (
-				payment.amount
-				if self.doc.party_account_currency == self.doc.currency
-				else payment.base_amount
-			)
+	def set_total_amount_to_default_mop(self):
+		# payment rows are in invoice currency; total_advance is in party account currency
+		total_advance = self.doc.total_advance
+		if self.doc.party_account_currency != self.doc.currency:
+			total_advance = total_advance / flt(self.doc.conversion_rate)
 
-		pending_amount = total_amount_to_pay - total_paid_amount
+		total_amount_to_pay = flt(
+			(self.doc.rounded_total or self.doc.grand_total) - total_advance - flt(self.doc.write_off_amount),
+			self.doc.precision("grand_total"),
+		)
+		total_paid_amount = sum(flt(payment.amount) for payment in self.doc.get("payments"))
+
+		# both are negative on a return, so a positive gap means the payments refund more than the total
+		pending_amount = flt(total_amount_to_pay - total_paid_amount, self.doc.precision("grand_total"))
 
 		if pending_amount > 0:
+			paid_rows = [payment for payment in self.doc.get("payments") if payment.amount]
+			if self.doc.return_against and len(paid_rows) == 1:
+				# refund through the only mode the invoice was paid with, as the desk form does
+				paid_rows[0].amount = total_amount_to_pay
+				return
+
 			default_mode_of_payment = frappe.db.get_value(
 				"POS Payment Method",
 				{"parent": self.doc.pos_profile, "default": 1},
@@ -1423,7 +1452,7 @@ class calculate_taxes_and_totals:
 					"payments",
 					{
 						"mode_of_payment": default_mode_of_payment.mode_of_payment,
-						"amount": pending_amount,
+						"amount": total_amount_to_pay,
 						"default": 1,
 					},
 				)
