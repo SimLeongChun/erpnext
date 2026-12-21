@@ -20,11 +20,14 @@ from erpnext.accounts.doctype.pos_closing_entry.test_pos_closing_entry import in
 from erpnext.accounts.doctype.pos_invoice.pos_invoice import make_sales_return
 from erpnext.accounts.doctype.pos_invoice.test_pos_invoice import create_pos_invoice
 from erpnext.accounts.doctype.pos_opening_entry.test_pos_opening_entry import create_opening_entry
+from erpnext.accounts.doctype.sales_invoice.test_sales_invoice import create_sales_invoice
 from erpnext.stock.doctype.item.test_item import make_item
 from erpnext.stock.doctype.serial_and_batch_bundle.test_serial_and_batch_bundle import (
 	get_serial_nos_from_bundle,
 )
 from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry
+from erpnext.tests.assertions import assert_raises_with_savepoint
+from erpnext.tests.permission_test_utils import make_fenced_user
 from erpnext.tests.utils import ERPNextTestSuite
 
 
@@ -244,6 +247,62 @@ class TestPOSInvoiceMergeLog(ERPNextTestSuite):
 				with self.set_user("Administrator"):
 					stock_entry.cancel()
 
+	def test_consolidation_without_sales_invoice_permissions(self):
+		role = "_Test POS Consolidation " + frappe.generate_hash(length=10)
+		frappe.get_doc({"doctype": "Role", "role_name": role, "desk_access": 1}).insert()
+		for doctype, ptypes in {
+			"POS Invoice": ("read", "create", "write", "submit"),
+			"POS Closing Entry": ("read", "create", "write", "submit", "cancel"),
+			"POS Opening Entry": ("read", "write", "submit"),
+			"POS Profile": ("read",),
+			"Sales Invoice": ("read",),
+		}.items():
+			frappe.permissions.add_permission(doctype, role)
+			for ptype in ptypes:
+				frappe.permissions.update_permission_property(doctype, role, 0, ptype, 1)
+		self.addCleanup(frappe.clear_cache)
+		user = make_fenced_user("pos-consolidation@example.com", [role, "Sales User"])
+
+		sale = sell_over_the_counter([("_Test Item", 1, 300)])
+		credit_note = refund_over_the_counter(sale)
+		for invoice in (sale, credit_note):
+			frappe.db.set_value("POS Invoice", invoice.name, "owner", user)
+		frappe.db.set_value("POS Opening Entry", self.opening_entry.name, "user", user)
+		self.opening_entry.user = user
+
+		with self.set_user(user):
+			self.assertTrue(frappe.has_permission("POS Invoice", "submit"))
+			self.assertFalse(frappe.has_permission("Sales Invoice", "submit"))
+
+			closing_entry = make_closing_entry_from_opening(self.opening_entry)
+			self.assertEqual(len(closing_entry.pos_invoices), 2)
+			closing_entry.insert()
+			closing_entry.submit()
+
+			for invoice in (sale, credit_note):
+				invoice.reload()
+				self.assertTrue(invoice.consolidated_invoice)
+				consolidated = frappe.get_doc("Sales Invoice", invoice.consolidated_invoice)
+				self.assertEqual(consolidated.docstatus, 1)
+				self.assertEqual(consolidated.is_return, invoice.is_return)
+
+			consolidated_invoices = [invoice.consolidated_invoice for invoice in (sale, credit_note)]
+			with self.set_user("Administrator"):
+				unrelated_invoice = create_sales_invoice()
+			frappe.db.set_value(
+				"POS Invoice", credit_note.name, "consolidated_invoice", unrelated_invoice.name
+			)
+			with assert_raises_with_savepoint(self, frappe.PermissionError):
+				closing_entry.reload().cancel()
+			self.assertEqual(frappe.db.get_value("Sales Invoice", unrelated_invoice.name, "docstatus"), 1)
+
+			frappe.db.set_value(
+				"POS Invoice", credit_note.name, "consolidated_invoice", consolidated_invoices[1]
+			)
+			closing_entry.reload().cancel()
+			for name in consolidated_invoices:
+				self.assertEqual(frappe.db.get_value("Sales Invoice", name, "docstatus"), 2)
+
 	def test_consolidation_for_customer_on_hold(self):
 		pos_inv = create_pos_invoice(rate=300, do_not_submit=1)
 		pos_inv.append("payments", {"mode_of_payment": "Cash", "account": "Cash - _TC", "amount": 300})
@@ -398,6 +457,28 @@ class TestPOSInvoiceMergeLog(ERPNextTestSuite):
 		]
 
 		self.assertEqual(actual, expected_item_wise_tax_details)
+
+	def test_consolidated_invoice_keeps_pos_invoice_without_taxes(self):
+		self.pos_profile.taxes_and_charges = "_Test Sales Taxes and Charges Template - _TC"
+		self.pos_profile.save()
+
+		pos_inv = create_pos_invoice(qty=1, rate=100, do_not_save=True)
+		pos_inv.set("taxes", [])
+		pos_inv.taxes_and_charges = None
+		pos_inv.run_method("calculate_taxes_and_totals")
+		pos_inv.append("payments", {"mode_of_payment": "Cash", "account": "Cash - _TC", "amount": 100})
+		pos_inv.paid_amount = pos_inv.base_paid_amount = 100
+		pos_inv.insert()
+		pos_inv.submit()
+
+		self.make_closing_entry()
+
+		pos_inv.load_from_db()
+		consolidated_invoice = frappe.get_doc("Sales Invoice", pos_inv.consolidated_invoice)
+
+		self.assertFalse(consolidated_invoice.get("taxes"))
+		self.assertEqual(consolidated_invoice.grand_total, 100)
+		self.assertEqual(consolidated_invoice.outstanding_amount, 0)
 
 	def test_consolidation_round_off_error_1(self):
 		"""
