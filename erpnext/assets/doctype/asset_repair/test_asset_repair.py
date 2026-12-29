@@ -331,7 +331,13 @@ class TestAssetRepair(ERPNextTestSuite):
 		self.assertEqual(increase_in_asset_value, 0)
 
 	def test_increase_in_asset_value_due_to_repair_cost_capitalisation(self):
-		asset = create_asset(calculate_depreciation=1, submit=1)
+		asset = create_asset(
+			calculate_depreciation=1,
+			opening_accumulated_depreciation=500,
+			opening_number_of_booked_depreciations=1,
+			depreciation_start_date="2021-12-31",
+			submit=1,
+		)
 		initial_asset_value = get_asset_value_after_depreciation(asset.name)
 		asset_repair = create_asset_repair(
 			asset=asset,
@@ -345,7 +351,8 @@ class TestAssetRepair(ERPNextTestSuite):
 		increase_in_asset_value = get_asset_value_after_depreciation(asset.name) - initial_asset_value
 		self.assertEqual(asset_repair.repair_cost, increase_in_asset_value)
 		self.assertEqual(asset.value_after_depreciation, asset.finance_books[0].value_after_depreciation)
-		self.assertNotEqual(asset.status, "Out of Order")
+		# repair lifts the value above the purchase amount, but the asset is still partly depreciated
+		self.assertEqual(asset.status, "Partially Depreciated")
 
 		asset_repair.cancel()
 		asset.reload()
@@ -454,6 +461,69 @@ class TestAssetRepair(ERPNextTestSuite):
 		self.assertEqual(
 			asset_repair_module.get_unallocated_repair_cost(pi.name, "Administrative Expenses - _TC"), 0
 		)
+
+	def test_repair_cost_excludes_returned_amount(self):
+		from erpnext.accounts.doctype.purchase_invoice.test_purchase_invoice import make_purchase_invoice
+		from erpnext.controllers.sales_and_purchase_return import make_return_doc
+
+		expense_account = "Administrative Expenses - _TC"
+		asset = create_asset(item_code="Macbook Pro", submit=1)
+		pi = make_purchase_invoice(
+			company=asset.company,
+			item="_Test Non Stock Item",
+			expense_account=expense_account,
+			cost_center="Main - _TC",
+			qty=2,
+			rate=1000,
+		)
+
+		debit_note = make_return_doc("Purchase Invoice", pi.name)
+		debit_note.items[0].qty = -1
+		debit_note.submit()
+		self.assertEqual(asset_repair_module.get_unallocated_repair_cost(pi.name, expense_account), 1000)
+
+		asset_repair = frappe.new_doc("Asset Repair")
+		asset_repair.update(
+			{
+				"asset": asset.name,
+				"failure_date": nowdate(),
+				"company": asset.company,
+				"capitalize_repair_cost": 1,
+				"repair_status": "Completed",
+				"completion_date": nowdate(),
+			}
+		)
+		asset_repair.append(
+			"invoices", {"purchase_invoice": pi.name, "expense_account": expense_account, "repair_cost": 1500}
+		)
+		self.assertRaises(frappe.ValidationError, asset_repair.submit)
+
+		asset_repair.invoices[0].repair_cost = 1000
+		asset_repair.submit()
+
+		debit_note = make_return_doc("Purchase Invoice", pi.name)
+		debit_note.items[0].qty = -1
+		self.assertRaises(frappe.ValidationError, debit_note.submit)
+
+		# a repair that doesn't capitalize leaves the expense in place, so it doesn't limit returns
+		other_pi = make_purchase_invoice(
+			item="_Test Non Stock Item", expense_account=expense_account, cost_center="Main - _TC"
+		)
+		asset_repair = frappe.copy_doc(asset_repair)
+		asset_repair.capitalize_repair_cost = 0
+		asset_repair.invoices[0].purchase_invoice = other_pi.name
+		asset_repair.invoices[0].repair_cost = other_pi.items[0].amount
+		asset_repair.submit()
+
+		make_return_doc("Purchase Invoice", other_pi.name).submit()
+
+		# with no repair on the invoice, a debit note that nets an account below 0 must still pass
+		other_pi = make_purchase_invoice(
+			item="_Test Non Stock Item", expense_account=expense_account, cost_center="Main - _TC"
+		)
+		debit_note = make_return_doc("Purchase Invoice", other_pi.name)
+		debit_note.items[0].expense_account = "Miscellaneous Expenses - _TC"
+		debit_note.submit()
 
 	def test_gl_entries_with_perpetual_inventory(self):
 		company = "_Test Company with perpetual inventory"
