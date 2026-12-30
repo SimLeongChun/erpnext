@@ -38,11 +38,13 @@ from pypika.functions import Coalesce
 from pypika.terms import ExistsCriterion
 
 import erpnext
+from erpnext.accounts.default_accounts import get_default_account, get_purpose_by_fieldname
 
 # imported to enable erpnext.accounts.utils.get_account_currency
 from erpnext.accounts.doctype.account.account import get_account_currency
 from erpnext.accounts.doctype.accounting_dimension.accounting_dimension import get_dimensions
 from erpnext.accounts.doctype.ledger_health.ledger_health import update_ledger_health
+from erpnext.deprecation_dumpster import deprecation_warning
 from erpnext.stock import get_warehouse_account_map
 from erpnext.stock.utils import get_combine_datetime, get_stock_value_on
 
@@ -1322,6 +1324,14 @@ def get_company_default(company: str, fieldname: str, ignore_validation: bool = 
 
 
 def _get_company_default(company: str, fieldname: str, ignore_validation: bool = False):
+	if purpose := get_purpose_by_fieldname(fieldname):
+		deprecation_warning(
+			"2026-11-23",
+			"v18",
+			f"The Company field {fieldname} was removed. Use erpnext.accounts.default_accounts.get_default_account(company, {purpose!r}) instead.",
+		)
+		return get_default_account(company, purpose, required=not ignore_validation)
+
 	value = frappe.get_cached_value("Company", company, fieldname)
 
 	if not ignore_validation and not value:
@@ -1610,10 +1620,9 @@ def get_account_balances_coa(company: str, include_default_fb_balances: bool = F
 	get_ledger_balances_query = (
 		frappe.get_query(GLEntry, fields=[GLEntry.account], ignore_permissions=False)
 		.select(
-			(Sum(Round(GLEntry.debit, precision)) - Sum(Round(GLEntry.credit, precision))).as_("balance"),
-			(
-				Sum(Round(GLEntry.debit_in_account_currency, precision))
-				- Sum(Round(GLEntry.credit_in_account_currency, precision))
+			Round(Sum(GLEntry.debit) - Sum(GLEntry.credit), precision).as_("balance"),
+			Round(
+				Sum(GLEntry.debit_in_account_currency) - Sum(GLEntry.credit_in_account_currency), precision
 			).as_("balance_in_account_currency"),
 		)
 		.groupby(GLEntry.account)
@@ -1642,7 +1651,9 @@ def get_account_balances_coa(company: str, include_default_fb_balances: bool = F
 	for account in reversed(account_list):
 		parent = account.get("parent_account")
 		if parent:
-			account_balances_cc[parent] += account_balances_cc.get(account.get("name"))
+			account_balances_cc[parent] = flt(
+				account_balances_cc[parent] + account_balances_cc.get(account.get("name")), precision
+			)
 
 	accounts_data = [
 		{
